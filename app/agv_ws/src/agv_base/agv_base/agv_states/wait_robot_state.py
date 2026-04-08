@@ -64,6 +64,15 @@ class WaitRobotState(State):
 
         # 🔍 檢查訂閱任務數量，若為 0 則回到 mission_select
         if len(self.node.latest_tasks) == 0:
+            # Local 模式下有路徑且有 MAGIC，不跳出，繼續等待路徑完成
+            local = getattr(self.node.agv_status, 'AGV_LOCAL', 0) or 0
+            magic = getattr(self.node.agv_status, 'MAGIC', 0) or 0
+            if local == 1 and magic > 0 and self.node.agv_status.AGV_PATH:
+                if self.count == 1:  # 避免刷屏，只在重置後第一次印
+                    self.node.get_logger().info(
+                        f"🔧 Local 模式 (MAGIC={magic}, PATH=1)，無任務但繼續等待路徑完成"
+                    )
+                return
             self.node.get_logger().warn("⚠️ 訂閱任務數量為 0，回到 mission select 狀態")
             context.set_state(context.MissionSelectState(self.node))
             return

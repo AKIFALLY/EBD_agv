@@ -8,7 +8,18 @@ class AStarAlgorithm:
 
     _site_map = None  # 類別層級共享的站點對應表
 
-    def __init__(self, start_node=None, end_node=None):
+    def __init__(self, start_node=None, end_node=None, blocked_nodes=None):
+        """
+        A* 路徑規劃演算法
+
+        Args:
+            start_node: 起始 Tag ID (int)
+            end_node: 目標 Tag ID (int)
+            blocked_nodes: 可選，要排除的 Tag ID 列表/集合。
+                          這些節點將從圖中完全移除，包含所有相關的邊。
+        """
+        # 儲存 blocked_nodes 為 set（O(1) 查詢效率）
+        self.blocked_nodes = set(blocked_nodes) if blocked_nodes else set()
 
         # Step 1: 讀取 JSON 檔
         self.source_data = self.load_path_test_json()
@@ -19,19 +30,84 @@ class AStarAlgorithm:
         # Step 3: 建立圖（以 CanToMoveTag 為來源 → TagNo 為目的）
         self.graph = self.build_graph_from_converted_data(self.converted_data)
 
+        # Step 4: 建立工作用圖（排除 blocked_nodes）
+        self.working_graph = self._create_working_graph()
+
         # 初始化 A* 用資料（如果有給定 start/end）
         if start_node is not None and end_node is not None:
             self.start_node = start_node
             self.end_node = end_node
+
+            # 驗證起終點有效性
+            self._validate_endpoints()
+
             self.open_set = set([self.start_node])
             self.closed_set = set()
             self.came_from = {}
 
-            self.g_score = {node: float('inf') for node in self.graph}
-            self.f_score = {node: float('inf') for node in self.graph}
+            # 使用 working_graph 初始化評分字典
+            self.g_score = {node: float('inf') for node in self.working_graph}
+            self.f_score = {node: float('inf') for node in self.working_graph}
             self.g_score[self.start_node] = 0
             self.f_score[self.start_node] = self.heuristic(self.start_node, self.end_node)
-        
+
+    def _create_working_graph(self):
+        """
+        建立排除 blocked_nodes 的圖形視圖
+
+        使用 NetworkX subgraph_view 實現高效能過濾：
+        - O(1) 建立時間（不複製圖形）
+        - 記憶體開銷最小
+        - 過濾在遍歷時進行
+
+        Returns:
+            nx.DiGraph: 過濾後的圖形視圖，或原圖（如果無需過濾）
+        """
+        if not self.blocked_nodes:
+            return self.graph
+
+        # 只保留存在於圖中的 blocked_nodes
+        valid_blocked = self.blocked_nodes & set(self.graph.nodes())
+        if not valid_blocked:
+            return self.graph
+
+        # 建立過濾視圖（高效能，不複製）
+        def filter_node(n):
+            return n not in valid_blocked
+
+        return nx.subgraph_view(self.graph, filter_node=filter_node)
+
+    def _validate_endpoints(self):
+        """
+        驗證起終點的有效性
+
+        Raises:
+            ValueError: 如果起點或終點在 blocked_nodes 中，或不存在於圖中
+        """
+        # 檢查起點是否被封鎖
+        if self.start_node in self.blocked_nodes:
+            raise ValueError(
+                f"❌ 起點 {self.start_node} 在 blocked_nodes 中，無法從被封鎖的節點出發"
+            )
+
+        # 檢查終點是否被封鎖
+        if self.end_node in self.blocked_nodes:
+            raise ValueError(
+                f"❌ 終點 {self.end_node} 在 blocked_nodes 中，無法前往被封鎖的節點"
+            )
+
+        # 檢查起點是否存在於工作圖中
+        if self.start_node not in self.working_graph:
+            raise ValueError(
+                f"❌ 起點 {self.start_node} 不存在於圖中"
+            )
+
+        # 檢查終點是否存在於工作圖中
+        if self.end_node not in self.working_graph:
+            raise ValueError(
+                f"❌ 終點 {self.end_node} 不存在於圖中"
+            )
+
     # ✅ 類別層級方法：讀取站點設定
     @classmethod
     def load_site_map(cls, path="/app/config/stationID.yaml"):
@@ -193,18 +269,32 @@ class AStarAlgorithm:
 #
     #        raise ValueError("❌ 找不到路徑")
 
-    #使用內建的A*演算法
+    # 使用內建的A*演算法
     def run(self):
+        """
+        執行 A* 路徑搜尋
+
+        Returns:
+            list: 路徑列表 [start, ..., end]
+            None: 當有指定 blocked_nodes 且找不到路徑時
+
+        Raises:
+            ValueError: 當沒有指定 blocked_nodes 且找不到路徑時（向後相容行為）
+        """
         try:
             path = nx.astar_path(
-                self.graph,#有向圖
-                self.start_node,#起始點
-                self.end_node,#結束點
-                heuristic=self.heuristic,#啟發函數
-                weight="weight"#權重
+                self.working_graph,  # 使用過濾後的工作圖
+                self.start_node,     # 起始點
+                self.end_node,       # 結束點
+                heuristic=self.heuristic,  # 啟發函數
+                weight="weight"      # 權重
             )
             return path
         except nx.NetworkXNoPath:
+            # 如果有指定 blocked_nodes，返回 None（預期的重路由行為）
+            if self.blocked_nodes:
+                return None
+            # 如果沒有 blocked_nodes，拋出異常（向後相容）
             raise ValueError(f"❌ 找不到從 {self.start_node} 到 {self.end_node} 的路徑")
 
     def split_32_to_16(self,value):

@@ -342,14 +342,18 @@ class MissionSelectState(State):
         local = self.node.agv_status.AGV_LOCAL if self.node.agv_status.AGV_LOCAL is not None else 0
 
         # 當 LOCAL 模式啟用時，印出條件狀態
+        # MAGIC 只接受任務開始狀態值: 1, 11, 13, 21
+        valid_magic_values = (1, 11, 13, 21)
         if local == 1:
             self.node.get_logger().info(
                 f"🔧 [Local Mode] 條件檢查: "
-                f"MAGIC={magic} (>0: {'✓' if magic > 0 else '✗'}), "
+                f"MAGIC={magic} (∈{{1,11,13,21}}: {'✓' if magic in valid_magic_values else '✗'}), "
                 f"END_POINT={end_point} (>0: {'✓' if end_point > 0 else '✗'}), "
                 f"AUTO={auto} (=1: {'✓' if auto == 1 else '✗'})"
             )
 
-        if magic > 0 and end_point > 0 and auto == 1 and local == 1:
+        # MAGIC 只接受任務開始狀態值: 1, 11, 13, 21
+        valid_magic_values = (1, 11, 13, 21)
+        if magic in valid_magic_values and end_point > 0 and auto == 1 and local == 1:
             self.node.node_id = end_point
             self.localMission = True

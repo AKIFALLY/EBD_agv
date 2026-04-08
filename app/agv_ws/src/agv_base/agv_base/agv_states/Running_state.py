@@ -113,25 +113,38 @@ class RunningState(State):
                 self.node.robot_finished = False  # 重置機器人完成狀態
                 context.set_state(context.WaitRobotState(self.node))
             else:
-                # 沒有找到有效任務，回到任務選擇狀態重新評估
-                self.node.get_logger().warn(
-                    f"⚠️ 任務 ID 為 0 或沒有找到有效任務，回到任務選擇狀態"
-                    f"\n  - latest_tasks 數量: {len(self.node.latest_tasks)}"
-                    f"\n  - 當前 AGV Name: {self.node.agv_name}"
-                    f"\n  - task_found: {task_found}"
-                )
-                # 增加診斷資訊：顯示前3個任務狀態
-                if self.node.latest_tasks:
-                    for idx, t in enumerate(self.node.latest_tasks[:3]):
-                        t_id = t.get('id') if isinstance(t, dict) else getattr(t, 'id', 0)
-                        t_agv_name = t.get('agv_name') if isinstance(t, dict) else getattr(t, 'agv_name', '')
-                        t_status_id = t.get('status_id') if isinstance(t, dict) else getattr(t, 'status_id', 0)
-                        self.node.get_logger().warn(
-                            f"  - Task[{idx}] id={t_id}, agv_name={t_agv_name}, status_id={t_status_id}"
-                        )
+                # 沒有找到有效任務，檢查是否為 Local 模式
+                local = self.node.agv_status.AGV_LOCAL if self.node.agv_status.AGV_LOCAL is not None else 0
+                magic = self.node.agv_status.MAGIC if self.node.agv_status.MAGIC is not None else 0
 
-                # 跳轉回任務選擇狀態
-                context.set_state(context.MissionSelectState(self.node))
+                # Local 模式：LOCAL=1 且 0 < MAGIC < 20 時，進入 WaitRobotState
+                if local == 1 and 0 < magic < 20:
+                    self.node.get_logger().info(
+                        f"✅ Local 模式到達目標 (LOCAL={local}, MAGIC={magic})，進入 WaitRobot 狀態"
+                    )
+                    self.node.robot_finished = False  # 重置機器人完成狀態
+                    context.set_state(context.WaitRobotState(self.node))
+                else:
+                    # 非 Local 模式或 MAGIC 不在範圍內，回到任務選擇狀態重新評估
+                    self.node.get_logger().warn(
+                        f"⚠️ 任務 ID 為 0 或沒有找到有效任務，回到任務選擇狀態"
+                        f"\n  - latest_tasks 數量: {len(self.node.latest_tasks)}"
+                        f"\n  - 當前 AGV Name: {self.node.agv_name}"
+                        f"\n  - task_found: {task_found}"
+                        f"\n  - LOCAL: {local}, MAGIC: {magic}"
+                    )
+                    # 增加診斷資訊：顯示前3個任務狀態
+                    if self.node.latest_tasks:
+                        for idx, t in enumerate(self.node.latest_tasks[:3]):
+                            t_id = t.get('id') if isinstance(t, dict) else getattr(t, 'id', 0)
+                            t_agv_name = t.get('agv_name') if isinstance(t, dict) else getattr(t, 'agv_name', '')
+                            t_status_id = t.get('status_id') if isinstance(t, dict) else getattr(t, 'status_id', 0)
+                            self.node.get_logger().warn(
+                                f"  - Task[{idx}] id={t_id}, agv_name={t_agv_name}, status_id={t_status_id}"
+                            )
+
+                    # 跳轉回任務選擇狀態
+                    context.set_state(context.MissionSelectState(self.node))
 
          
 
