@@ -137,8 +137,61 @@ class Robot():
         self.update_pgno_success = False
         self.update_pgno_failed = False
 
+        # 🐕 PLC 請求看門狗：以下四條路徑都是「送出後把 step 設為 1，等 callback
+        # 才歸零」，callback 沒來就會永遠停在 case 1 而且不會有任何錯誤訊息。
+        # 逾時後由看門狗把 step 歸零，讓機械臂通訊能自行恢復。
+        self.plc_watchdog = getattr(node, 'plc_watchdog', None)
+        self.wd_read_status = None
+        self.wd_update_pgno = None
+        self.wd_update_parameter = None
+        self.wd_read_parameter = None
+        if self.plc_watchdog is not None:
+            self.wd_read_status = self.plc_watchdog.register(
+                'robot_read_status', self._reset_read_status, timeout_sec=3.0)
+            self.wd_update_pgno = self.plc_watchdog.register(
+                'robot_update_pgno', self._reset_update_pgno, timeout_sec=3.0)
+            self.wd_update_parameter = self.plc_watchdog.register(
+                'robot_update_parameter', self._reset_update_parameter, timeout_sec=3.0)
+            self.wd_read_parameter = self.plc_watchdog.register(
+                'robot_read_parameter', self._reset_read_parameter, timeout_sec=3.0)
+
+    # ---- 看門狗支援 ----------------------------------------------------
+
+    def _watchdog_begin(self, name):
+        if self.plc_watchdog is not None and name is not None:
+            self.plc_watchdog.begin(name)
+
+    def _watchdog_end(self, name):
+        if self.plc_watchdog is not None and name is not None:
+            self.plc_watchdog.end(name)
+
+    def _reset_read_status(self):
+        """看門狗回呼：PGNO / Error Number 讀取逾時，回到可重送狀態。"""
+        self.pgno_read_requested = False
+        self.error_number_read_requested = False
+        self.read_step = 0
+
+    def _reset_update_pgno(self):
+        """看門狗回呼：PGNO 寫入逾時，回到可重送狀態。"""
+        self.write_step = 0
+
+    def _reset_update_parameter(self):
+        """看門狗回呼：參數寫入逾時，回到可重送狀態。"""
+        self.update_parameter_step = 0
+
+    def _reset_read_parameter(self):
+        """看門狗回呼：Robot Parameter 讀取逾時，回到可重送狀態。"""
+        self.robot_parameter_read_requested = False
+        self.read_robot_parameter_step = 0
+
     def read_pgno_callback(self, response):
         """PGNO 讀取回調函數"""
+        if response is None:
+            self.node.get_logger().error("❌ read_pgno_callback 無回應 (response=None)")
+            self._reset_read_status()
+            self._watchdog_end(self.wd_read_status)
+            return
+
         # 設定 PGNO 相關狀態
         self.read_pgno_success = response.success
         self.read_pgno_failed = not response.success
@@ -161,6 +214,7 @@ class Robot():
         # 檢查是否兩個讀取都完成
         if not self.pgno_read_requested and not self.error_number_read_requested:
             self.read_step = 0
+            self._watchdog_end(self.wd_read_status)
             # 記錄 Error Number 資訊（如果有的話）
             if (self.read_error_number_response is not None and
                 self.read_error_number_response.success and
@@ -171,6 +225,12 @@ class Robot():
 
     def read_error_number_callback(self, response):
         """Error Number 讀取回調函數"""
+        if response is None:
+            self.node.get_logger().error("❌ read_error_number_callback 無回應 (response=None)")
+            self._reset_read_status()
+            self._watchdog_end(self.wd_read_status)
+            return
+
         self.read_error_number_success = response.success
         self.read_error_number_failed = not response.success
         self.read_error_number_response = response
@@ -192,6 +252,7 @@ class Robot():
         # 檢查是否兩個讀取都完成
         if not self.pgno_read_requested and not self.error_number_read_requested:
             self.read_step = 0
+            self._watchdog_end(self.wd_read_status)
             # 記錄 Error Number 資訊（如果有的話）
             if (response.success and response.value != "0"):
                 #self.node.get_logger().info(f"🔍 Robot Error Number: {response.value}")
@@ -199,6 +260,12 @@ class Robot():
 
     def read_robot_parameter_callback(self, response):
         """Robot Parameter 讀取回調函數"""
+        if response is None:
+            self.node.get_logger().error("❌ read_robot_parameter_callback 無回應 (response=None)")
+            self._reset_read_parameter()
+            self._watchdog_end(self.wd_read_parameter)
+            return
+
         self.read_robot_parameter_success = response.success
         self.read_robot_parameter_failed = not response.success
         self.read_robot_parameter_response = response
@@ -253,17 +320,32 @@ class Robot():
             self.node.get_logger().info(success_msg)
 
         self.read_robot_parameter_step = 0
+        self._watchdog_end(self.wd_read_parameter)
 
     def update_pgno_callback(self, response):
+        self.write_step = 0
+        self._watchdog_end(self.wd_update_pgno)
+        if response is None:
+            self.node.get_logger().error("❌ update_pgno_callback 無回應 (response=None)")
+            self.update_pgno_success = False
+            self.update_pgno_failed = True
+            return
+
         self.update_pgno_success = response.success
         self.update_pgno_failed = not response.success
         self.update_pgno_response = response
-        self.write_step = 0
 
     def update_parameter_callback(self, response):
+        self.update_parameter_step = 0
+        self._watchdog_end(self.wd_update_parameter)
+        if response is None:
+            self.node.get_logger().error("❌ update_parameter_callback 無回應 (response=None)")
+            self.update_parameter_success = False
+            self.update_parameter_failed = True
+            return
+
         self.update_parameter_success = response.success
         self.update_parameter_failed = not response.success
-        self.update_parameter_step = 0
 
     def read_robot_status(self):
         """同時讀取 PGNO 和 Error Number 的方法"""
@@ -280,22 +362,30 @@ class Robot():
                 #self.node.get_logger().info("發送 PGNO 和 Error Number 讀取請求")
 
                 # 讀取 PGNO
-                self.pgno_read_requested = True
-                self.plc_client.async_read_data(
+                pgno_sent = self.plc_client.async_read_data(
                     device_type=device_type,
                     address=pgno_address,
                     callback=self.read_pgno_callback
                 )
+                self.pgno_read_requested = bool(pgno_sent)
 
                 # 讀取 Error Number
-                self.error_number_read_requested = True
-                self.plc_client.async_read_data(
+                error_sent = self.plc_client.async_read_data(
                     device_type=device_type,
                     address=error_number_address,
                     callback=self.read_error_number_callback
                 )
+                self.error_number_read_requested = bool(error_sent)
+
+                # ⚠️ 任一請求沒送出，對應的 callback 就不會來，維持 step=0 下次重送
+                if not (pgno_sent and error_sent):
+                    self.node.get_logger().warn(
+                        "⚠️ Robot 狀態讀取未完整送出（service 未就緒），下個週期重試")
+                    self._reset_read_status()
+                    return
 
                 self.read_step = 1
+                self._watchdog_begin(self.wd_read_status)
 
             case 1:
                 # 等待 PGNO 和 Error Number 讀取完成（已注释避免日志污染）
@@ -307,9 +397,14 @@ class Robot():
         match self.write_step:
             case 0:
                 self.node.get_logger().info("Send Update PGNO")
-                self.plc_client.async_write_data(
-                    device_type=update_pgno_device_type, address=update_pgno_address, value=write_data, callback=self.update_pgno_callback)
+                if not self.plc_client.async_write_data(
+                        device_type=update_pgno_device_type, address=update_pgno_address,
+                        value=write_data, callback=self.update_pgno_callback):
+                    self.node.get_logger().warn(
+                        "⚠️ Update PGNO 未送出（service 未就緒），下個週期重試")
+                    return
                 self.write_step = 1
+                self._watchdog_begin(self.wd_update_pgno)
             case 1:
                 # 等待 Update PGNO 完成（已注释避免日志污染）
                 pass
@@ -320,9 +415,15 @@ class Robot():
         parameter = self.parameter.values()
         match self.update_parameter_step:
             case 0:
-                self.plc_client.async_write_continuous_data(
-                    device_type=update_parameter_device_type, start_address=self.parameter_start_address, values=parameter, callback=self.update_parameter_callback)
+                if not self.plc_client.async_write_continuous_data(
+                        device_type=update_parameter_device_type,
+                        start_address=self.parameter_start_address,
+                        values=parameter, callback=self.update_parameter_callback):
+                    self.node.get_logger().warn(
+                        "⚠️ Robot 參數寫入未送出（service 未就緒），下個週期重試")
+                    return
                 self.update_parameter_step = 1
+                self._watchdog_begin(self.wd_update_parameter)
 
             case 1:
                 # 等待更新參數完成（已注释避免日志污染）
@@ -336,71 +437,17 @@ class Robot():
 
         match self.read_robot_parameter_step:
             case 0:
+                if not self.plc_client.async_read_continuous_data(
+                        device_type=device_type,
+                        start_address=address,
+                        count=count,
+                        callback=self.read_robot_parameter_callback):
+                    self.node.get_logger().warn(
+                        "⚠️ Robot 參數讀取未送出（service 未就緒），下個週期重試")
+                    return
                 self.robot_parameter_read_requested = True
-                self.plc_client.async_read_continuous_data(
-                    device_type=device_type,
-                    start_address=address,
-                    count=count,
-                    callback=self.read_robot_parameter_callback
-                )
                 self.read_robot_parameter_step = 1
-
-            case 1:
-                self.node.get_logger().info("等待 Robot Parameter 讀取完成")
-
-    def check_parameter_match(self, expected_values: dict) -> tuple[bool, str]:
-        """
-        檢查讀取的參數是否符合預期
-
-        Args:
-            expected_values: {屬性名: 預期值}
-                            例如 {'w114': 1, 'w115': 2}
-                            屬性名使用小寫 (w110-w12f)
-
-        Returns:
-            (是否全部匹配, 訊息)
-            - True: 所有參數都匹配
-            - False: 有參數不匹配或尚未讀取
-
-        Example:
-            >>> match, msg = robot.check_parameter_match({'w114': 1, 'w115': 2})
-            >>> if not match:
-            >>>     logger.warn(f"參數檢查: {msg}")
-        """
-        if not self.read_robot_parameter_success:
-            return (False, "參數尚未讀取成功")
-
-        mismatches = []
-        for attr_name, expected_value in expected_values.items():
-            actual_value = getattr(self, attr_name, None)
-            if actual_value is None:
-                mismatches.append(f"{attr_name.upper()}: 未讀取到值")
-            elif actual_value != expected_value:
-                mismatches.append(
-                    f"{attr_name.upper()}: 預期={expected_value}, 實際={actual_value}"
-                )
-
-        if mismatches:
-            return (False, "; ".join(mismatches))
-
-        return (True, "所有參數匹配")
-
-    def read_robot_parameter(self):
-        """讀取 Robot Parameter (從 W110 開始連續讀取 32 word)"""
-        device_type = 'W'
-        address = '110'
-        count = 32
-
-        match self.read_robot_parameter_step:
-            case 0:
-                self.robot_parameter_read_requested = True
-                self.plc_client.async_read_continuous_data(
-                    device_type=device_type,
-                    start_address=address,
-                    count=count,
-                    callback=self.read_robot_parameter_callback
-                )
-                self.read_robot_parameter_step = 1
+                self._watchdog_begin(self.wd_read_parameter)
 
             case 1:
                 self.node.get_logger().info("等待 Robot Parameter 讀取完成")

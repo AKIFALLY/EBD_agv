@@ -63,47 +63,89 @@ class HokuyoDMS8Bit():
         self.unload_req = False
         self.ready = False
 
+        # 🐕 PLC 請求看門狗：六條路徑都是「送出後把 step 設為 1，等 callback 才歸零」，
+        # callback 沒來就會永遠停在 case 1。名稱帶上 config_key，因為同一個節點上
+        # 可能掛多個 HokuyoDMS8Bit 實例。
+        self.plc_watchdog = getattr(node, 'plc_watchdog', None)
+        self._wd_names = {}
+        for step_attr in ('valid_step', 'port_number_step', 'tr_req_step',
+                          'busy_step', 'complete_step', 'hokuyo_input_step'):
+            self._wd_names[step_attr] = None
+            if self.plc_watchdog is not None:
+                self._wd_names[step_attr] = self.plc_watchdog.register(
+                    f"{self.config_key}.{step_attr}",
+                    lambda attr=step_attr: setattr(self, attr, 0),
+                    timeout_sec=3.0,
+                )
+
+    # ---- 看門狗支援 ----------------------------------------------------
+
+    def _watchdog_begin(self, step_attr):
+        name = self._wd_names.get(step_attr)
+        if self.plc_watchdog is not None and name is not None:
+            self.plc_watchdog.begin(name)
+
+    def _watchdog_end(self, step_attr):
+        name = self._wd_names.get(step_attr)
+        if self.plc_watchdog is not None and name is not None:
+            self.plc_watchdog.end(name)
+
+    def _sent_or_retry(self, sent, step_attr, label):
+        """請求沒送出時保持 step=0 讓下個週期重送；送出則進入等待並開始計時。"""
+        if not sent:
+            self.node.get_logger().warn(f"⚠️ {label} 未送出（service 未就緒），下個週期重試")
+            return False
+        setattr(self, step_attr, 1)
+        self._watchdog_begin(step_attr)
+        return True
+
     def valid_callback(self, response):
         self.node.get_logger().info(f"Read Valid value: {response}")
-        self.valid_response = response
-        self.valid_success = response.success
-        self.valid_failed = not response.success
         self.valid_step = 0
+        self._watchdog_end('valid_step')
+        self.valid_response = response
+        self.valid_success = bool(response and response.success)
+        self.valid_failed = not self.valid_success
 
     def port_number_callback(self, response):
         self.node.get_logger().info(f"Read Port Number value: {response}")
-        self.port_number_response = response
-        self.port_number_success = response.success
-        self.port_number_failed = not response.success
         self.port_number_step = 0
+        self._watchdog_end('port_number_step')
+        self.port_number_response = response
+        self.port_number_success = bool(response and response.success)
+        self.port_number_failed = not self.port_number_success
 
     def tr_req_callback(self, response):
         self.node.get_logger().info(f"Read TR_REQ value: {response}")
-        self.tr_req_response = response
-        self.tr_req_success = response.success
-        self.tr_req_failed = not response.success
         self.tr_req_step = 0
+        self._watchdog_end('tr_req_step')
+        self.tr_req_response = response
+        self.tr_req_success = bool(response and response.success)
+        self.tr_req_failed = not self.tr_req_success
 
     def busy_callback(self, response):
         self.node.get_logger().info(f"Read Busy value: {response}")
-        self.busy_response = response
-        self.busy_success = response.success
-        self.busy_failed = not response.success
         self.busy_step = 0
+        self._watchdog_end('busy_step')
+        self.busy_response = response
+        self.busy_success = bool(response and response.success)
+        self.busy_failed = not self.busy_success
 
     def complete_callback(self, response):
         self.node.get_logger().info(f"Read Complete value: {response}")
-        self.complete_response = response
-        self.complete_success = response.success
-        self.complete_failed = not response.success
         self.complete_step = 0
+        self._watchdog_end('complete_step')
+        self.complete_response = response
+        self.complete_success = bool(response and response.success)
+        self.complete_failed = not self.complete_success
 
     def hokuyo_input_callback(self, response):
         self.node.get_logger().info(f"Read Hokuyo Input value: {response}")
-        self.hokuyo_input_response = response
-        self.hokuyo_input_success = response.success
-        self.hokuyo_input_failed = not response.success
         self.hokuyo_input_step = 0
+        self._watchdog_end('hokuyo_input_step')
+        self.hokuyo_input_response = response
+        self.hokuyo_input_success = bool(response and response.success)
+        self.hokuyo_input_failed = not self.hokuyo_input_success
         if self.hokuyo_input_success:
             self.load_req = bool(int(self.hokuyo_input_response.values[0]))
             self.unload_req = bool(int(self.hokuyo_input_response.values[1]))
@@ -113,9 +155,9 @@ class HokuyoDMS8Bit():
         match self.valid_step:
             case 0:
                 self.node.get_logger().info("Send 寫入Valid")
-                self.plc_client.async_write_data(
-                    device_type=self.device_type, address=self.address, value=data, callback=self.valid_callback)
-                self.valid_step = 1
+                self._sent_or_retry(self.plc_client.async_write_data(
+                    device_type=self.device_type, address=self.address, value=data,
+                    callback=self.valid_callback), 'valid_step', '寫入Valid')
             case 1:
                 self.node.get_logger().info("等待寫入Valid")
 
@@ -130,9 +172,10 @@ class HokuyoDMS8Bit():
         match self.port_number_step:
             case 0:
                 self.node.get_logger().info("Send 寫入Port Number")
-                self.plc_client.async_write_continuous_data(
-                    device_type=self.device_type, start_address=port_address, values=binary_strings, callback=self.port_number_callback)
-                self.port_number_step = 1
+                self._sent_or_retry(self.plc_client.async_write_continuous_data(
+                    device_type=self.device_type, start_address=port_address,
+                    values=binary_strings, callback=self.port_number_callback),
+                    'port_number_step', '寫入Port Number')
             case 1:
                 self.node.get_logger().info("等待寫入Port Number")
 
@@ -141,9 +184,9 @@ class HokuyoDMS8Bit():
         match self.tr_req_step:
             case 0:
                 self.node.get_logger().info("Send 寫入TR_REQ")
-                self.plc_client.async_write_data(
-                    device_type=self.device_type, address=tr_req_address, value=data, callback=self.tr_req_callback)
-                self.tr_req_step = 1
+                self._sent_or_retry(self.plc_client.async_write_data(
+                    device_type=self.device_type, address=tr_req_address, value=data,
+                    callback=self.tr_req_callback), 'tr_req_step', '寫入TR_REQ')
             case 1:
                 self.node.get_logger().info("等待寫入TR_REQ")
 
@@ -152,9 +195,9 @@ class HokuyoDMS8Bit():
         match self.busy_step:
             case 0:
                 self.node.get_logger().info("Send 寫入Busy")
-                self.plc_client.async_write_data(
-                    device_type=self.device_type, address=busy_address, value=data, callback=self.busy_callback)
-                self.busy_step = 1
+                self._sent_or_retry(self.plc_client.async_write_data(
+                    device_type=self.device_type, address=busy_address, value=data,
+                    callback=self.busy_callback), 'busy_step', '寫入Busy')
             case 1:
                 self.node.get_logger().info("等待寫入Busy")
 
@@ -163,9 +206,9 @@ class HokuyoDMS8Bit():
         match self.complete_step:
             case 0:
                 self.node.get_logger().info("Send 寫入Complete")
-                self.plc_client.async_write_data(
-                    device_type=self.device_type, address=complete_address, value=data, callback=self.complete_callback)
-                self.complete_step = 1
+                self._sent_or_retry(self.plc_client.async_write_data(
+                    device_type=self.device_type, address=complete_address, value=data,
+                    callback=self.complete_callback), 'complete_step', '寫入Complete')
             case 1:
                 self.node.get_logger().info("等待寫入Complete")
 
@@ -174,8 +217,9 @@ class HokuyoDMS8Bit():
         match self.hokuyo_input_step:
             case 0:
                 self.node.get_logger().info("Send 讀取Hokuyo Input")
-                self.plc_client.async_read_continuous_data(
-                    device_type=self.device_type, start_address=hokuyo_input_address, count=8, callback=self.hokuyo_input_callback)
-                self.hokuyo_input_step = 1
+                self._sent_or_retry(self.plc_client.async_read_continuous_data(
+                    device_type=self.device_type, start_address=hokuyo_input_address,
+                    count=8, callback=self.hokuyo_input_callback),
+                    'hokuyo_input_step', '讀取Hokuyo Input')
             case 1:
                 self.node.get_logger().info("等待讀取Hokuyo Input")

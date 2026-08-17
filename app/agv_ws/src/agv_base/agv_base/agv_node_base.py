@@ -4,6 +4,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 import threading
 from rclpy.clock import Clock
 from plc_interfaces.srv import ReadContinuousByte  # 替換成你的實際 service 名稱
@@ -11,6 +12,7 @@ from keyence_plc.keyence_plc_memory import PlcMemory
 from plc_proxy.plc_client import PlcClient
 from agv_base.states.idle_state import IdleState
 from agv_base.agv_status import AgvStatus
+from agv_base.plc_watchdog import PlcRequestWatchdog
 from agv_interfaces.msg import AgvStatus as AgvStatusMsg
 from db_proxy_interfaces.msg import Task as TaskMsg
 import json
@@ -27,8 +29,21 @@ class AgvNodebase(Node):
         self.dMmemory = PlcMemory(
             65536 * 2
         )  # PLC 記憶體大小 65536 word (1 word = 2 byte)
+        # 💓 心跳專屬 callback group
+        # 節點其餘的 timer 與 service client 全部共用預設的
+        # MutuallyExclusiveCallbackGroup，只要有任何一個 callback 阻塞
+        # （狀態機裡的同步 requests 呼叫最壞可阻塞 10 秒以上），
+        # 心跳 timer 就完全排不到執行機會，DM7800 會停在定值直到阻塞結束。
+        # MultiThreadedExecutor 救不了這件事 —— 同一個 mutually-exclusive
+        # group 一次只准跑一個 callback，開幾條執行緒都一樣。
+        # 把心跳 timer 與它專用的 PlcClient 放進獨立 group，才能讓心跳
+        # 真正跑在自己的執行緒上，不受狀態機與 Web API 影響。
+        self.cb_heartbeat = MutuallyExclusiveCallbackGroup()
+
         # 創建服務客戶端讀--讀取AGV_PLC狀態
         self.plc_client = PlcClient(self)
+        # 心跳寫入專用 client（與 self.plc_client 分開，避免共用預設 group）
+        self.heartbeat_plc_client = PlcClient(self, callback_group=self.cb_heartbeat)
 
         # self.client = self.create_client(ReadContinuousByte, 'read_continuous_byte')
         # 輸出日誌信息
@@ -53,7 +68,8 @@ class AgvNodebase(Node):
         self.base_context = BaseContext(IdleState(self))  # 初始狀態為 Idle
         # 50ms 執行一次主迴圈(read plc data , context.handle)
         self.timer = self.create_timer(0.05, self.main_loop_timer)
-        self.timer_to_write_status = self.create_timer(0.2, self.toWriteStatus)
+        self.timer_to_write_status = self.create_timer(
+            0.2, self.toWriteStatus, callback_group=self.cb_heartbeat)
         self._status_publisher = self.create_publisher(AgvStatusMsg, "/agv/status", 10)
         self.clock = Clock()  # 建立 ROS 2 時鐘
         self.start_time = self.clock.now()  # 記錄請求開始時間
@@ -65,7 +81,21 @@ class AgvNodebase(Node):
         self.plc_heartbeat = 0  # PLC 心跳計數器
         self.BaseState = 0  # 狀態機狀態
         self.writing_status = False  # 狀態寫入 PLC 標誌
-        self.count = 0  # 計數器，用於執行次數
+        self.status_file_write_count = 0  # 狀態檔寫入次數（用於日誌節流）
+
+        # 🐕 PLC 請求看門狗：requesting / writing_status 都是「等 callback 才會清」的
+        # 旗標，callback 一旦沒來（service 未就緒、回應遺失、callback 被餓死）就會
+        # 永久卡住。看門狗負責在逾時後把旗標歸零，讓 PLC 通訊能自行恢復。
+        self.plc_watchdog = PlcRequestWatchdog(self)
+        self.plc_watchdog.register(
+            'read_status', self._reset_plc_read_request, timeout_sec=2.0)
+        self.plc_watchdog.register(
+            'write_status', self._reset_plc_write_request, timeout_sec=2.0)
+        # 看門狗也放進心跳 group：其他 group 被阻塞時它仍能執行，
+        # 心跳寫入的 callback 一旦遺失才能即時把 writing_status 解開。
+        # 兩個重置函式都只做單一 bool 指派，跨 group 存取無競態風險。
+        self.plc_watchdog_timer = self.create_timer(
+            0.5, self.plc_watchdog.check, callback_group=self.cb_heartbeat)
 
         # self.start(one_cycle_ms=50)
         self.last_one_sec = int(time.time() * 1000)  # 取得現在時間（ms）
@@ -150,8 +180,6 @@ class AgvNodebase(Node):
 
         try:
             # self.get_logger().info(f"requesting!{self.requesting}")
-            if self.requesting:
-                self.count += 1
             self.read_plc_data()
 
             # 🔄 檢查訂閱超時並啟用資料庫備援
@@ -199,9 +227,8 @@ class AgvNodebase(Node):
                 except Exception as e:
                     self.get_logger().warn(f"⚠️ 狀態顯示異常: {e}")
 
-            if self.count > 30:
-                self.requesting = False  # 重置請求狀態
-                self.count = 0  # 重置計數器
+            # requesting 的逾時重置改由 plc_watchdog 負責（以壁鐘時間為準，
+            # 主迴圈被阻塞時仍能正確判定逾時），此處不再用 tick 計數。
         except Exception as e:
             self.get_logger().error(f"❌ 主迴圈異常: {e}")
 
@@ -213,6 +240,14 @@ class AgvNodebase(Node):
         except Exception as e:
             self.get_logger().error(f"未處理的 AGV 狀態機異常: {e}")
 
+    def _reset_plc_read_request(self):
+        """看門狗回呼：PLC 狀態讀取逾時，解除進行中旗標讓下個週期重試。"""
+        self.requesting = False
+
+    def _reset_plc_write_request(self):
+        """看門狗回呼：PLC 狀態寫入逾時，解除進行中旗標讓心跳恢復寫入。"""
+        self.writing_status = False
+
     def read_plc_data(self):  # 讀取AGV_PLC資料
         # 請求中不再請求
         if self.requesting:
@@ -223,16 +258,22 @@ class AgvNodebase(Node):
         if elapsed_time_ms < self.read_cycle_time_ms:
             return
 
-        self.requesting = True
         self.start_time = self.clock.now()  # 使用 ROS 時鐘記錄時間
         start_address = "7600"
-        self.plc_client.async_read_continuous_byte(
+        sent = self.plc_client.async_read_continuous_byte(
             device_type="DM",
             start_address="7600",
             count=200,
             callback=lambda res, sa=start_address: self.response_callback(
                 res, sa),
         )
+        # ⚠️ 請求沒送出時 callback 永遠不會被呼叫，不能設 requesting 旗標
+        if not sent:
+            self.get_logger().warn("⚠️ PLC 讀取請求未送出（service 未就緒），下個週期重試")
+            return
+
+        self.requesting = True
+        self.plc_watchdog.begin('read_status')
         # self.get_logger().info(f"📡 發送請求到 PLC: DM {start_address}，請求數量: 200")
 
     def publish_agv_status(self):
@@ -279,7 +320,9 @@ class AgvNodebase(Node):
             # self.get_logger().info(
             #    f"Service call duration: {elapsed_time:.3f} ms"
             # )  # 顯示執行時間
-            if response.success:
+            if response is None:
+                self.get_logger().warn("⚠️ PLC 讀取無回應 (response=None)")
+            elif response.success:
                 self.dMmemory.set_memory(int(start_address), response.values)
                 self.agv_status.get_agv_status(self.dMmemory)
                 self.agv_status.get_agv_bitstatus(self.dMmemory)
@@ -301,6 +344,7 @@ class AgvNodebase(Node):
             self.get_logger().error(f"Service call failed: {str(e)}")
         finally:
             self.requesting = False  # 重置請求狀態
+            self.plc_watchdog.end('read_status')
 
     def toWriteStatus(self):
         """寫入AGV狀態到PLC (DM7800: heartbeat, DM7801: BaseState, DM7802: AGV state)"""
@@ -340,21 +384,33 @@ class AgvNodebase(Node):
         # 寫入資料到DM7800 (三個暫存器: heartbeat, BaseState, agv_state)
         valuedata = [str(self.plc_heartbeat), str(self.BaseState), str(agv_state)]
         try:
-            self.plc_client.async_write_continuous_data(
+            sent = self.heartbeat_plc_client.async_write_continuous_data(
                 device_type='DM',
                 start_address='7800',
                 values=valuedata,
                 callback=self.plc_write_status_callback
             )
+            # ⚠️ 請求沒送出時 callback 永遠不會被呼叫。舊版無條件設 writing_status=True，
+            # 會讓心跳從此再也寫不出去（PLC 端 watchdog 判定通訊中斷）。
+            if not sent:
+                self.get_logger().warn("⚠️ 心跳寫入未送出（service 未就緒），下個週期重試")
+                return
+
             self.writing_status = True  # 設置寫入狀態標誌
+            self.plc_watchdog.begin('write_status')
             # self.get_logger().info("✅ AGV 狀態已寫入 PLC (DM7800)")
         except Exception as e:
             self.get_logger().error(f"寫入 PLC 狀態失敗: {str(e)}")
+            self.writing_status = False
+            self.plc_watchdog.end('write_status')
             return
 
     def plc_write_status_callback(self, response):
         self.writing_status = False  # 重置寫入狀態標誌
-        if response.success:
+        self.plc_watchdog.end('write_status')
+        if response is None:
+            self.get_logger().warn("⚠️ 狀態寫入PLC無回應 (response=None)")
+        elif response.success:
             # self.get_logger().info("✅ 狀態寫入PLC成功")
             pass
         else:
@@ -526,7 +582,8 @@ class AgvNodebase(Node):
                 json.dump(status_dict, f, ensure_ascii=False, indent=2)
             
             # 偶爾記錄成功寫入（避免過多日誌）
-            if self.count % 100 == 0:  # 每100次記錄一次
+            self.status_file_write_count += 1
+            if self.status_file_write_count % 100 == 0:  # 每100次記錄一次
                 self.get_logger().debug(f"✅ 完整 AGV 狀態已寫入 {status_file}")
                 
         except Exception as e:
@@ -561,6 +618,14 @@ class AgvNodebase(Node):
 
         return default_config
 
+    def _is_plc_local_mode(self) -> bool:
+        """AGV PLC 是否切在 LOCAL 模式 (DM7636 bit6)。
+
+        AGV_LOCAL 尚未讀到值 (None) 時視為非 LOCAL，維持既有的派工行為。
+        """
+        local = getattr(self.agv_status, 'AGV_LOCAL', None)
+        return bool(local)
+
     def _setup_tasks_api_polling(self):
         """建立 tasks Web API 輪詢 timer"""
         self.tasks_api_timer = self.create_timer(
@@ -575,11 +640,25 @@ class AgvNodebase(Node):
     def _fetch_tasks_from_api(self):
         """從 AGVC Web API 取得任務列表
 
-        只在 Base=AutoState 且 AGV=MissionSelectState 時才執行查詢
+        只在 Base=AutoState 且 AGV=MissionSelectState 時才執行查詢，
+        且 PLC 處於 LOCAL 模式時完全不查詢。
         """
         import time
         from agv_base.states.auto_state import AutoState
         from agv_base.agv_states.mission_select_state import MissionSelectState
+
+        # 🔧 LOCAL 模式：任務由 HMI 直接下達（MAGIC + END_POINT），不需要 AGVC 派工。
+        # 這裡跳過查詢有兩個目的：
+        #   1. 省掉一次同步的 requests 呼叫 —— 它與心跳寫入共用 callback group，
+        #      逾時會連帶把心跳一起卡住。
+        #   2. 避免殘留的遠端任務在 LOCAL 模式下被誤判執行。
+        # 注意 AGV_LOCAL 來自 PLC 讀取 (DM7636 bit6)，PLC 通訊中斷時它是舊值，
+        # 所以這個判斷不能取代 plc_watchdog，只是減少對外阻塞的機會。
+        if self._is_plc_local_mode():
+            if self.latest_tasks:
+                self.get_logger().info("🔧 LOCAL 模式：停止 Task API 查詢並清除既有任務列表")
+                self.latest_tasks = []
+            return
 
         # 🔒 狀態檢查：只在特定狀態下才查詢 task
         # 檢查 Base 層是否為 AutoState
@@ -669,6 +748,7 @@ class AgvNodebase(Node):
     def destroy_node(self):
         self.stop()
         self.plc_client.destroy()
+        self.heartbeat_plc_client.destroy()
         super().destroy_node()
 
 
