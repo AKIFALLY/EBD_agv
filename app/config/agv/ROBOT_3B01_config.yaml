@@ -1,0 +1,15 @@
+
+ROBOT_3B01:
+  agv_core_node:
+    ros__parameters:
+      device_id: "ROBOT_3B01"
+      device_type: "ROBOT"
+      description: "三橋測試AGV01"
+      max_speed: 1.5
+      max_payload: 500
+      safety_distance: 0.5
+
+  plc_service:
+    ros__parameters:
+      plc_ip: "192.168.2.100"
+      plc_port: 8501

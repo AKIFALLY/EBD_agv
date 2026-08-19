@@ -45,6 +45,7 @@ show_main_menu() {
     echo -e "${YELLOW}⚙️ 配置管理工具:${NC}"
     echo -e "  ${GREEN}zenoh-config${NC}       # Zenoh Router 配置管理"
     echo -e "  ${GREEN}hardware-config${NC}    # 硬體映射配置管理"
+    echo -e "  ${GREEN}agv-name${NC}           # AGV 名稱管理 (檢查/新增/改名/切換/修正)"
     echo ""
     echo -e "${YELLOW}📋 日誌分析工具:${NC}"
     echo -e "  ${GREEN}log-scan${NC}           # 日誌錯誤掃描"
@@ -111,6 +112,8 @@ show_tools_help() {
     echo -e "${YELLOW}配置管理工具:${NC}"
     echo -e "  zenoh-config     - 管理 Zenoh Router 配置 (查看/編輯/驗證)"
     echo -e "  hardware-config  - 管理硬體映射配置 (設備/MAC地址)"
+    echo -e "  agv-name         - AGV 名稱管理 (device.yaml 的 agv_name + config/agv 參數檔)"
+    echo -e "                     r agv-name status | list | new <名稱> | rename <舊> <新> | use <名稱> | fix"
     echo ""
     echo -e "${YELLOW}日誌分析工具:${NC}"
     echo -e "  log-scan         - 掃描所有容器日誌中的警告和錯誤"
@@ -218,6 +221,17 @@ run_zenoh_config() {
 run_hardware_config() {
     echo -e "${BLUE}⚙️ 硬體映射配置管理...${NC}"
     bash -c "cd '$SCRIPT_DIR' && scripts/config-tools/hardware-mapping.sh"
+}
+
+# AGV 名稱管理工具
+run_agv_name() {
+    local script="$SCRIPT_DIR/scripts/config-tools/agv-name-manager.py"
+    if [ ! -f "$script" ]; then
+        echo -e "${RED}❌ 找不到 AGV 名稱管理工具${NC}"
+        echo -e "${YELLOW}檔案應該在: $script${NC}"
+        exit 1
+    fi
+    python3 "$script" "$@"
 }
 
 # TAFL 驗證工具
@@ -366,7 +380,11 @@ case "${1:-menu}" in
     "hardware-config")
         run_hardware_config
         ;;
-        
+    "agv-name")
+        shift  # 移除 'agv-name' 參數
+        run_agv_name "$@"
+        ;;
+
     # TAFL 工具
     "tafl-validate")
         shift  # 移除 'tafl-validate' 參數
