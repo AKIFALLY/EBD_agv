@@ -40,6 +40,20 @@ class AgvNodebase(Node):
         # 真正跑在自己的執行緒上，不受狀態機與 Web API 影響。
         self.cb_heartbeat = MutuallyExclusiveCallbackGroup()
 
+        # 🌐 Tasks Web API 專屬 callback group
+        # _fetch_tasks_from_api 用的是同步的 requests.get(timeout=5.0)，AGVC 連不上
+        # 時每次呼叫會阻塞 5 秒。它原本掛在預設的 MutuallyExclusiveCallbackGroup，
+        # 與 main_loop_timer(read_plc_data + context_handle) 及 plc_client 的讀取
+        # 回應 callback 同組 —— 同一個 mutually-exclusive group 一次只准跑一個
+        # callback，開再多執行緒也一樣，於是 PLC 讀取被整整餓死 5 秒。
+        # 後果不只是 read_status 逾時：agv_status 停在舊值、context_handle 沒跑，
+        # base_context 就永遠卡在 AutoState，_fetch_tasks_from_api 的 AutoState
+        # 守門因此一直成立 —— 即使操作員已經把車切出自動模式，查詢也停不下來，
+        # 形成「API 阻塞 → 讀不到 PLC → 不知道已離開 Auto → 繼續打 API」的死循環。
+        # 拆出獨立 group 後，API 阻塞只會影響它自己，PLC 讀取照常更新狀態，
+        # 守門條件才能真的隨著 AGV_Auto / AGV_LOCAL 生效。
+        self.cb_tasks_api = MutuallyExclusiveCallbackGroup()
+
         # 創建服務客戶端讀--讀取AGV_PLC狀態
         self.plc_client = PlcClient(self)
         # 心跳寫入專用 client（與 self.plc_client 分開，避免共用預設 group）
@@ -629,7 +643,8 @@ class AgvNodebase(Node):
     def _setup_tasks_api_polling(self):
         """建立 tasks Web API 輪詢 timer"""
         self.tasks_api_timer = self.create_timer(
-            self.tasks_api_interval, self._fetch_tasks_from_api
+            self.tasks_api_interval, self._fetch_tasks_from_api,
+            callback_group=self.cb_tasks_api
         )
         self.get_logger().info(
             f"🌐 Tasks Web API 輪詢已建立\n"
@@ -662,7 +677,13 @@ class AgvNodebase(Node):
 
         # 🔒 狀態檢查：只在特定狀態下才查詢 task
         # 檢查 Base 層是否為 AutoState
+        # 與 LOCAL 模式一致：離開 Auto 時也要清掉既有任務列表。latest_tasks 是
+        # 「所有狀態共享」的全域列表，只 return 不清的話，操作員 Auto→Manual→Auto
+        # 切回來時，狀態機可能在下一次輪詢刷新前先讀到切換前的殘留任務。
         if not isinstance(self.base_context.state, AutoState):
+            if self.latest_tasks:
+                self.get_logger().info("🔧 非 Auto 模式：停止 Task API 查詢並清除既有任務列表")
+                self.latest_tasks = []
             return
 
         # 檢查 AGV 層是否為 MissionSelectState
